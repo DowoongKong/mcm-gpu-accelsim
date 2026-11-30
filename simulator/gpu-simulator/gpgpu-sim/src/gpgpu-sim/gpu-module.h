@@ -189,6 +189,14 @@ class gpu_page_table {
   unsigned long long deferred_ft_commits() const { return m_ft_commits; }
   unsigned long long deferred_ft_dedups() const { return m_ft_dedups; }
   unsigned long long deferred_ft_max_batch() const { return m_ft_max_batch; }
+  // Same-cycle tie rule: 0 = chiplet order (lowest chiplet wins), 1 = per page, chiplets in
+  // rotated order starting at hash(VPN) % n_chiplets.
+  void     set_first_touch_tie_policy(unsigned p) { m_ft_tie_policy = p; }
+  // Keys unowned at commit, and those first touched by 2+ chiplets in that cycle (any policy).
+  unsigned long long ft_data_keys() const { return m_ft_data_keys; }
+  unsigned long long ft_data_ties() const { return m_ft_data_ties; }
+  unsigned long long ft_pt_keys() const { return m_ft_pt_keys; }
+  unsigned long long ft_pt_ties() const { return m_ft_pt_ties; }
   unsigned first_touch_node_owner(uint64_t va, int level) const;  // level 1=PDP,2=PD,3=PT
   unsigned first_touch_data_owner(uint64_t va) const;
 
@@ -236,6 +244,9 @@ class gpu_page_table {
   unsigned long long m_ft_commits = 0;    // buffered entries committed
   unsigned long long m_ft_dedups = 0;     // commits that inserted nothing
   unsigned long long m_ft_max_batch = 0;  // largest single-cycle batch
+  unsigned m_ft_tie_policy = 0;
+  unsigned long long m_ft_data_keys = 0, m_ft_data_ties = 0, m_ft_pt_keys = 0, m_ft_pt_ties = 0;
+  void count_first_touch_ties();  // read-only pass over the pending batch
 
   // Set by load_placement(): owners come from the file, not from first touch.
   bool m_placement_frozen = false;

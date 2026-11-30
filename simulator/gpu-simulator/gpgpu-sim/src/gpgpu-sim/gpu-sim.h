@@ -548,6 +548,7 @@ class gpgpu_sim_config : public power_config,
   bool get_gmmu_local_ptw() const { return gmmu_local_ptw; }
   // Replay the placement map's PFNs (data, PT nodes, root), not only its owners.
   bool get_gmmu_placement_exact() const { return gmmu_placement_exact; }
+  unsigned get_gmmu_first_touch_tie_policy() const { return gmmu_first_touch_tie_policy; }
   unsigned get_l2_tlb_ports() const { return m_shader_config.gpgpu_l2_tlb_ports; }
   unsigned get_l2_tlb_starts_per_cycle() const {
     return m_shader_config.gpgpu_l2_tlb_starts_per_cycle;
@@ -658,6 +659,7 @@ class gpgpu_sim_config : public power_config,
   // Data pages are not replicated. 0 = one page table for all chiplets.
   bool gmmu_local_ptw;
   bool gmmu_placement_exact;  // replay map PFNs exactly (needs a v3 map)
+  unsigned gmmu_first_touch_tie_policy;  // same-cycle first-touch tie rule (0 lowest chiplet, 1 hashed)
 
   // Per-chiplet L2 TLB geometry, one group per page size (4KB/64KB/2MB).
   unsigned m_l2_tlb_sets;          // set by -gpgpu_l2_tlb_sets

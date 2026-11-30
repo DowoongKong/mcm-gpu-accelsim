@@ -1242,17 +1242,80 @@ void gpu_page_table::enable_deferred_first_touch(unsigned n_chiplets) {
   m_ft_buf.assign(n_chiplets, std::vector<uint64_t>());
 }
 
+static inline uint64_t ft_tie_mix(uint64_t x) {  // splitmix64 finalizer
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+void gpu_page_table::count_first_touch_ties() {
+  // (key, chiplet) for data pages and PT nodes not yet owned; sorted, so the count is order-free.
+  std::vector<std::pair<uint64_t, unsigned>> d, p;
+  for (unsigned c = 0; c < m_ft_buf.size(); c++)
+    for (uint64_t va : m_ft_buf[c]) {
+      const uint64_t kd = page_vpn(va, m_mod->page_shift_for_va(va));
+      const uint64_t kp = ((uint64_t)pt_pml4_idx(va) << 18) | ((uint64_t)pt_pdp_idx(va) << 9) | pt_pd_idx(va);
+      if (m_data_owner.find(kd) == m_data_owner.end()) d.emplace_back(kd, c);
+      if (m_pt_owner.find(kp) == m_pt_owner.end()) p.emplace_back(kp, c);
+    }
+  auto tally = [](std::vector<std::pair<uint64_t, unsigned>>& v, unsigned long long& keys,
+                  unsigned long long& ties) {
+    std::sort(v.begin(), v.end());
+    for (size_t i = 0; i < v.size();) {
+      size_t j = i;
+      unsigned chiplets = 0;
+      for (; j < v.size() && v[j].first == v[i].first; j++)
+        if (j == i || v[j].second != v[j - 1].second) chiplets++;
+      keys++;
+      if (chiplets > 1) ties++;
+      i = j;
+    }
+  };
+  tally(d, m_ft_data_keys, m_ft_data_ties);
+  tally(p, m_ft_pt_keys, m_ft_pt_ties);
+}
+
 void gpu_page_table::commit_deferred_first_touch() {
   if (!m_defer_ft) return;
-  // Chiplet order, then arrival order: the same order as a 1-thread run.
+  bool empty = true;
+  for (const auto& b : m_ft_buf) empty = empty && b.empty();
+  if (empty) return;
+  count_first_touch_ties();
   unsigned long long batch = 0;
-  for (unsigned c = 0; c < m_ft_buf.size(); c++) {
-    for (uint64_t va : m_ft_buf[c]) {
-      if (!record_first_touch(va, c)) m_ft_dedups++;
+  if (m_ft_tie_policy == 0) {
+    // Chiplet order, then arrival order: the same order as a 1-thread run.
+    for (unsigned c = 0; c < m_ft_buf.size(); c++) {
+      for (uint64_t va : m_ft_buf[c]) {
+        if (!record_first_touch(va, c)) m_ft_dedups++;
+        m_ft_commits++;
+        batch++;
+      }
+      m_ft_buf[c].clear();
+    }
+  } else {
+    // Rank = chiplet distance from hash(VPN), then chiplet, then arrival: a total order over
+    // per-chiplet buffers, so any thread count gives the same owners.
+    const unsigned n = m_ft_buf.size();
+    struct ft_entry { unsigned rank, chiplet; size_t idx; uint64_t va; };
+    std::vector<ft_entry> v;
+    for (unsigned c = 0; c < n; c++)
+      for (size_t i = 0; i < m_ft_buf[c].size(); i++) {
+        const uint64_t va = m_ft_buf[c][i];
+        const unsigned h = (unsigned)(ft_tie_mix(page_vpn(va, m_mod->page_shift_for_va(va))) % n);
+        v.push_back({(c + n - h) % n, c, i, va});
+      }
+    std::sort(v.begin(), v.end(), [](const ft_entry& a, const ft_entry& b) {
+      if (a.rank != b.rank) return a.rank < b.rank;
+      if (a.chiplet != b.chiplet) return a.chiplet < b.chiplet;
+      return a.idx < b.idx;
+    });
+    for (const ft_entry& e : v) {
+      if (!record_first_touch(e.va, e.chiplet)) m_ft_dedups++;
       m_ft_commits++;
       batch++;
     }
-    m_ft_buf[c].clear();
+    for (unsigned c = 0; c < n; c++) m_ft_buf[c].clear();
   }
   if (batch > m_ft_max_batch) m_ft_max_batch = batch;
 }

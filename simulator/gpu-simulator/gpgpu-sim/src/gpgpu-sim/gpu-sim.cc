@@ -1085,6 +1085,12 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
                         "root at the PFN recorded in the (v3) map, not only on the recorded owner "
                         "chiplet. 0 = replay owners only and re-derive PFNs (pre-existing behaviour)",
                         "0");
+  option_parser_register(opp, "-gmmu_first_touch_tie_policy", OPT_UINT32,
+                        &gmmu_first_touch_tie_policy,
+                        "owner of a page or page-table node first touched by several chiplets in the "
+                        "same cycle: 0 = lowest chiplet (pre-existing behaviour), 1 = per page, "
+                        "chiplets in rotated order starting at hash(VPN) % n_chiplets",
+                        "0");
   option_parser_register(opp, "-gmmu_local_ptw", OPT_BOOL,
                         &gmmu_local_ptw,
                         "replicate the page table on every chiplet (own root/CR3 and own "
@@ -1820,9 +1826,16 @@ void gpgpu_sim::init() {
   // Defer first-touch owner inserts out of the parallel passes; they are committed once per cycle
   // in chiplet order (as 1 thread would) and read only in later cycles, so any thread count agrees.
   if (m_gpu_module && m_gpu_module->get_page_table() &&
-      !m_gpu_module->get_page_table()->deferred_first_touch_enabled())
+      !m_gpu_module->get_page_table()->deferred_first_touch_enabled()) {
     m_gpu_module->get_page_table()->enable_deferred_first_touch(
         m_gpu_module->get_num_chiplets());
+    const unsigned tie = m_config.get_gmmu_first_touch_tie_policy();
+    if (tie > 1) {
+      fprintf(stderr, "FATAL: -gmmu_first_touch_tie_policy %u (expected 0 or 1)\n", tie);
+      abort();
+    }
+    m_gpu_module->get_page_table()->set_first_touch_tie_policy(tie);
+  }
 
   // run a CUDA grid on the GPU microarchitecture simulator
   gpu_sim_cycle = 0;
@@ -1964,6 +1977,11 @@ void gpgpu_sim::print_stats(unsigned long long streamID) {
       const unsigned long long d = m_gpu_module->get_page_table()->deferred_ft_dedups();
       printf("[REF_DEFER] commits=%llu dedup=%llu new_pages=%llu max_batch=%llu\n",
              c, d, c - d, m_gpu_module->get_page_table()->deferred_ft_max_batch());
+      // [FT_TIE]: unowned keys at commit and those touched by 2+ chiplets in that cycle (cumulative).
+      const gpu_page_table* pt = m_gpu_module->get_page_table();
+      printf("[FT_TIE] policy=%u data_keys=%llu data_ties=%llu pt_keys=%llu pt_ties=%llu\n",
+             m_config.get_gmmu_first_touch_tie_policy(), pt->ft_data_keys(), pt->ft_data_ties(),
+             pt->ft_pt_keys(), pt->ft_pt_ties());
     }
     // Optional: write the first-touch placement map for a later measurement run.
     {
