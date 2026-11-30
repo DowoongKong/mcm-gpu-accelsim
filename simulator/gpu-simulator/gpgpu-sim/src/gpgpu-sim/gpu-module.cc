@@ -1505,10 +1505,19 @@ void gpu_page_table::premap_from_placement() {
   // 4KB frames per data page (PT nodes always take one).
   const uint64_t frames = 1ULL << (shift - GPU_PAGE_SHIFT);
 
+  // A page whose PT node owners the map leaves out is not premapped: demand paging maps it on first
+  // touch, with node owners from that touch and the map's data owner.
+  auto nodes_listed = [&](uint64_t va) {
+    const uint64_t pml4 = pt_pml4_idx(va), pdp = pt_pdp_idx(va), pd = pt_pd_idx(va);
+    return m_pdp_owner.count(pml4) && m_pd_owner.count((pml4 << 9) | pdp) &&
+           (shift == GPU_HUGE_SHIFT || m_pt_owner.count((pml4 << 18) | (pdp << 9) | pd));
+  };
   std::vector<uint64_t> vpns;
   vpns.reserve(m_data_owner.size());
-  for (const auto& kv : m_data_owner) vpns.push_back(kv.first);
+  for (const auto& kv : m_data_owner)
+    if (nodes_listed(kv.first << shift)) vpns.push_back(kv.first);
   std::sort(vpns.begin(), vpns.end());
+  const size_t deferred = m_data_owner.size() - vpns.size();
 
   // (A) Data PFNs first, in vpn order, so they do not depend on -gmmu_local_ptw node copies.
   std::vector<uint64_t> data_pfn(vpns.size());
@@ -1536,7 +1545,10 @@ void gpu_page_table::premap_from_placement() {
   printf("[PLACEMENT] premap: mapped %zu data pages (page_shift=%u), "
          "pt_nodes=%zu pt_pages=%zu (%.2f MB)\n",
          vpns.size(), shift, pt_node_count(), pt_page_count(),
-         (double)(pt_page_count() * GPU_PAGE_SIZE) / (1024.0 * 1024.0)); 
+         (double)(pt_page_count() * GPU_PAGE_SIZE) / (1024.0 * 1024.0));
+  if (deferred)
+    printf("[PLACEMENT] premap: deferred %zu data pages to first touch "
+           "(their PT node owners are not in the map; data owners kept)\n", deferred);
 }
 // ============================================================================
 
