@@ -1,0 +1,61 @@
+--- a/util/tracer_nvbit/tracer_tool/tracer_tool.cu
++++ b/util/tracer_nvbit/tracer_tool/tracer_tool.cu
+@@ -5,6 +5,7 @@
+ #include <inttypes.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+@@ -392,6 +393,20 @@
+ 
+       int opcode_id = opcode_to_id_map[instr->getOpcode()];
+ 
++      /* LDGSTS trailing predicate operand = cp.async source predicate: lanes where it is false (after !) zero-fill shared
++       * memory without reading or translating global memory, so they are dropped from the traced mask. */
++      int src_pred_num = -1;
++      int src_pred_not = 0;
++      if (strncmp(instr->getOpcode(), "LDGSTS", 6) == 0) {
++        for (int i = 0; i < instr->getNumOperands(); ++i) {
++          const InstrType::operand_t *op = instr->getOperand(i);
++          if (op->type == InstrType::OperandType::PRED) {
++            src_pred_num = op->u.pred.num;
++            src_pred_not = op->is_not ? 1 : 0;
++          }
++        }
++      }
++
+       /* check all operands. For now, we ignore constant, TEX, predicates and
+        * unified registers. We only report vector regisers */
+       int src_oprd[MAX_SRC];
+@@ -481,6 +496,12 @@
+         nvbit_add_call_arg_const_val32(instr, (int)line_num);
+         /* Add instruction index for current instr (spinlock detection) */
+         nvbit_add_call_arg_const_val32(instr, (uint32_t)instr->getIdx());
++        /* Source predicate of LDGSTS (constant 1 = always read for other instructions) */
++        if (src_pred_num >= 0)
++          nvbit_add_call_arg_pred_val_at(instr, src_pred_num);
++        else
++          nvbit_add_call_arg_const_val32(instr, 1);
++        nvbit_add_call_arg_const_val32(instr, src_pred_not);
+ 
+         mem_oper_idx--;
+       } while (mem_oper_idx >= 0);
+--- a/util/tracer_nvbit/tracer_tool/inject_funcs.cu
++++ b/util/tracer_nvbit/tracer_tool/inject_funcs.cu
+@@ -25,9 +25,12 @@
+                 int32_t srcReg5, int32_t srcNum, uint64_t immediate,
+                 uint64_t pchannel_dev, uint64_t ptotal_dynamic_instr_counter,
+                 uint64_t preported_dynamic_instr_counter, uint64_t pstop_report,
+-                uint32_t line_num, uint32_t instr_idx) {
++                uint32_t line_num, uint32_t instr_idx, int src_pred,
++                int src_pred_not) {
+   const int active_mask = __ballot_sync(__activemask(), 1);
+-  const int predicate_mask = __ballot_sync(__activemask(), pred);
++  /* Lanes whose cp.async source predicate is false do not access global memory */
++  const int src_on = (src_pred != 0) ^ (src_pred_not != 0);
++  const int predicate_mask = __ballot_sync(__activemask(), pred && src_on);
+   const int laneid = get_laneid();
+   const int first_laneid = __ffs(active_mask) - 1;
+ 
