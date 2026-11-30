@@ -1,4 +1,5 @@
 upstream: accel-sim-framework https://github.com/accel-sim/accel-sim-framework.git commit 3016c658f810bdae9a14bf4534ee99e9945eedae (Tue Mar 24 11:47:03 2026 +0800 Fix kernel attribute query when cuLaunchKernel uses CUkernel handles (#521))
 our changes: util/tracer_nvbit/tracer_tool/tracer_tool.cu only = patch 28 (async/driver memcpy recording, docs/s1_tracer_async_memcpy.ko.md) + patch 30 (SASS dump, docs/s25_tracer_sass_dump_patch30.ko.md); NVBit core in the tree: 1.7.6
+patch 31 (2026-11-25, our_tracer_patch31_vs_patch30.diff, on top of patch 28 + 30): LDGSTS (cp.async) lanes whose source predicate is false zero-fill shared memory without reading global memory; they are now left out of the traced mask, so the simulator no longer translates and loads their addresses. tracer_tool.cu + inject_funcs.cu. Traces captured from 2026-11-25 on use it.
  util/tracer_nvbit/tracer_tool/tracer_tool.cu | 85 +++++++++++++++++++++++++---
  1 file changed, 77 insertions(+), 8 deletions(-)
