@@ -191,7 +191,13 @@ void icnt_reg_options(class OptionParser* opp) {
   option_parser_register(opp, "-icnt_icp_port_width", OPT_UINT32,
                          &g_inct_config.icp_port_width,
                          "flits per cycle of a chiplet's ICP egress port (send to the "
-                         "ring); 0 = -icnt_xbar_port_width", "0");
+                         "ring); 0 = -icnt_xbar_port_width (with -icnt_icp_per_dir 1: "
+                         "as wide as one ring link)", "0");
+  option_parser_register(opp, "-icnt_icp_per_dir", OPT_BOOL,
+                         &g_inct_config.icp_per_dir,
+                         "1 = one ICP egress port per ring direction (the chiplet xbar feeds "
+                         "each ring link directly); 0 = one egress port shared by both directions",
+                         "0");
   option_parser_register(opp, "-icnt_ring_credit", OPT_BOOL,
                          &g_inct_config.ring_credit,
                          "1 = ring flow control: a link starts a packet only while its wire holds "

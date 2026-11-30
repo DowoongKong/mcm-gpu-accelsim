@@ -54,6 +54,7 @@ struct inct_config {
   unsigned ring_link_width;  // flits drained per cycle per link (BW = LW * flit * freq)
   unsigned xbar_port_width;  // intra-chiplet xbar: flits drained per cycle per OUTPUT port
   unsigned icp_port_width;   // flits per cycle of the ICP egress output; 0 = xbar_port_width
+  bool icp_per_dir;          // one ICP egress output per ring direction (needs the ring)
   bool xbar_input_limit;     // SM and L2 inputs send at most xbar_port_width flits per cycle
   bool ring_credit;          // ring flow control: bounded wire + bubble injection
 };
@@ -89,7 +90,9 @@ class xbar_router {
   // Flit count of one mem_fetch, using the same rule as Push(); for buffer checks.
   unsigned flits_of(void* data) const;
   // ICP is the last node index in this router (clusters, then mems, then ICP).
+  // With two ICPs, icp_index() is the clockwise egress and icp_index() + 1 the counter-clockwise one.
   unsigned icp_index() const { return _n_shader + _n_mem; }
+  void set_icp_port_width(unsigned w) { m_icp_port_width = w ? w : 1; }
   // Can output `o` be a packet's destination on the router? Used by the XBAR_CAND_CHECK assert.
   bool is_out_candidate(unsigned o) const {
     for (unsigned c : m_out_cand) if (c == o) return true;
@@ -189,12 +192,12 @@ class xbar_router {
   unsigned m_icp_port_width;  // flits per cycle of the ICP egress output (>=1)
   // Grant width of output `out`: the ICP egress has its own width.
   unsigned out_width(unsigned out) const {
-    return (_n_icp && out == icp_index()) ? m_icp_port_width : m_port_width;
+    return (_n_icp && out >= icp_index()) ? m_icp_port_width : m_port_width;
   }
   // -icnt_xbar_input_limit: flits each input sent this cycle (the ICP ingress is not limited).
   bool m_input_limit;
   vector<unsigned> m_in_sent;
-  unsigned _n_icp;  // number of inter-chiplet ports on this router (0 or 1)
+  unsigned _n_icp;  // inter-chiplet ports on this router: 0, 1, or 2 (one egress per ring direction)
   bool m_inter_via_ring;  // when true, do NOT inflate remote flits (ring owns inter BW)
 
  public:
@@ -233,7 +236,11 @@ class ring_net {
   // Inject at node src toward dst. false (no-op) if the outgoing link buffer is full.
   bool inject(unsigned src, unsigned dst, unsigned final_dev, void* data, unsigned flits,
               unsigned cls) {
-    unsigned dir = dir_of(src, dst);
+    return inject_dir(src, dir_of(src, dst), dst, final_dev, data, flits, cls);
+  }
+  // Same, on a direction chosen by the caller (0 = cw, 1 = ccw).
+  bool inject_dir(unsigned src, unsigned dir, unsigned dst, unsigned final_dev, void* data,
+                  unsigned flits, unsigned cls) {
     if (link[src][dir].size() >= m_buf) return false;
     if (link[src][dir].size() + 1 == m_buf) {  // last free slot
       cr_inject_last_slot++;
@@ -371,6 +378,10 @@ class ring_net {
   std::vector<std::vector<unsigned long long> > link_occ_sum;
   unsigned long long link_occ_samples = 0;
   unsigned ring_N() const { return N; }
+  // Hops from s to d going direction dir (0 = cw, 1 = ccw).
+  unsigned ring_dist(unsigned s, unsigned d, unsigned dir) const {
+    return dir ? (s + N - d) % N : (d + N - s) % N;
+  }
   // [RINGSRC]: ring time (inject -> eject) per source chiplet.
   std::vector<unsigned long long> ringlat_src_sum[RING_CLS];
   std::vector<unsigned long long> ringlat_src_cnt[RING_CLS];
@@ -483,12 +494,21 @@ class LocalInterconnect {
   unsigned bytes_to_flits(unsigned bytes) const;
   std::vector<ring_net*> m_ring;           // one ring per subnet (when m_use_ring)
   void handoff_ring();                     // ICP egress<->ring<->ICP ingress
+  // -icnt_icp_per_dir: each chiplet xbar has a cw and a ccw egress port.
+  bool m_icp_per_dir = false;
+  // Per source device: next direction for equidistant destinations (only its own thread pushes).
+  std::vector<unsigned> m_tie_turn;
+  unsigned egress_dir(unsigned in, unsigned src_ch, unsigned dst_ch, unsigned subnet);
 
   // [RINGINJ]: egress-busy cycles and failed/successful injects per (subnet, src chiplet).
   std::vector<std::vector<unsigned long long> > m_rinj_egress_busy;
   std::vector<std::vector<unsigned long long> > m_rinj_stall;
   std::vector<std::vector<unsigned long long> > m_rinj_ok;
   unsigned long long m_rinj_advances = 0;
+  // [RINGINJDIR]: the same per (subnet, 2 * chiplet + direction) with per-direction egress.
+  std::vector<std::vector<unsigned long long> > m_rinj_dir_busy;
+  std::vector<std::vector<unsigned long long> > m_rinj_dir_stall;
+  std::vector<std::vector<unsigned long long> > m_rinj_dir_ok;
 
   // Lookups (within each chiplet router: clusters first, then mems, ICP last).
   unsigned dev_chiplet(unsigned dev) const { return m_dev_chiplet[dev]; }

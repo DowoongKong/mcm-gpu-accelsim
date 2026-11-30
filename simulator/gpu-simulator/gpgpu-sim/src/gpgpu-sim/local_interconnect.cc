@@ -71,7 +71,7 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
   _n_shader = n_shader;
   _n_icp = n_icp;
   m_inter_via_ring = inter_via_ring;
-  total_nodes = n_shader + n_mem + n_icp;  // clusters, mems, then the ICP
+  total_nodes = n_shader + n_mem + n_icp;  // clusters, mems, then the ICP(s)
   verbose = m_localinct_config.verbose;
   grant_cycles = m_localinct_config.grant_cycles;
   grant_cycles_count = m_localinct_config.grant_cycles;
@@ -105,10 +105,10 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
     for (unsigned o = 0; o < total_nodes; ++o) m_out_cand.push_back(o);
   } else if (router_type == REQ_NET) {
     for (unsigned o = _n_shader; o < _n_shader + _n_mem; ++o) m_out_cand.push_back(o);
-    if (_n_icp) m_out_cand.push_back(icp_index());
+    for (unsigned k = 0; k < _n_icp; ++k) m_out_cand.push_back(icp_index() + k);
   } else {
     for (unsigned o = 0; o < _n_shader; ++o) m_out_cand.push_back(o);
-    if (_n_icp) m_out_cand.push_back(icp_index());
+    for (unsigned k = 0; k < _n_icp; ++k) m_out_cand.push_back(icp_index() + k);
   }
   // Pending-input counts, one slot per possible destination index.
   m_out_pending.assign(total_nodes, 0u);
@@ -515,7 +515,10 @@ void LocalInterconnect::CreateInterconnect(unsigned m_n_shader, unsigned m_n_mem
     icnt_fatal("-icnt_ring_buf 0 leaves no ring buffer; use 1 or more.");
   if (m_use_ring && m_inct_config.ring_credit && m_inct_config.ring_buf < 2)  // bubble keeps one slot
     icnt_fatal("-icnt_ring_credit 1 needs -icnt_ring_buf 2 or more (one slot stays free for forwarding).");
-  const unsigned n_icp = (m_n_chiplets > 1) ? 1u : 0u;
+  m_icp_per_dir = m_inct_config.icp_per_dir && (m_n_chiplets > 1);
+  if (m_icp_per_dir && !m_use_ring)
+    icnt_fatal("-icnt_icp_per_dir 1 needs the ring (-icnt_use_ring 1).");
+  const unsigned n_icp = (m_n_chiplets > 1) ? (m_icp_per_dir ? 2u : 1u) : 0u;
   net.resize(n_subnets);
   for (unsigned s = 0; s < n_subnets; ++s) {
     net[s].resize(m_n_chiplets, nullptr);
@@ -548,6 +551,22 @@ void LocalInterconnect::CreateInterconnect(unsigned m_n_shader, unsigned m_n_mem
     m_rinj_stall.assign(n_subnets, std::vector<unsigned long long>(m_n_chiplets, 0));
     m_rinj_ok.assign(n_subnets, std::vector<unsigned long long>(m_n_chiplets, 0));
   }
+  if (m_icp_per_dir) {
+    // Each egress port is as wide as its ring link unless -icnt_icp_port_width sets it.
+    unsigned w = m_inct_config.icp_port_width;
+    if (w == 0)
+      w = (m_inct_config.ring_link_width * m_flit_bytes_inter + m_flit_bytes_local - 1) /
+          m_flit_bytes_local;
+    for (unsigned s = 0; s < n_subnets; ++s)
+      for (unsigned ch = 0; ch < m_n_chiplets; ++ch) net[s][ch]->set_icp_port_width(w);
+    m_tie_turn.assign(n_shader + n_mem, 0u);
+    m_rinj_dir_busy.assign(n_subnets, std::vector<unsigned long long>(2 * m_n_chiplets, 0));
+    m_rinj_dir_stall.assign(n_subnets, std::vector<unsigned long long>(2 * m_n_chiplets, 0));
+    m_rinj_dir_ok.assign(n_subnets, std::vector<unsigned long long>(2 * m_n_chiplets, 0));
+    printf("[ICNT] ICP egress: one port per ring direction, %u flits x %u B per cycle each "
+           "(ring link %u flits x %u B)\n", w, m_flit_bytes_local,
+           m_inct_config.ring_link_width, m_flit_bytes_inter);
+  }
 }
 
 void LocalInterconnect::Init() {
@@ -568,8 +587,18 @@ void LocalInterconnect::Push(unsigned in, unsigned out, void* data, unsigned int
   } else {                                                     // REMOTE
     // The admitted packet must fit by the flits it really occupies.
     assert(net[subnet][src_ch]->Has_Buffer_In(m_local_idx[in], net[subnet][src_ch]->flits_of(data)));
-    net[subnet][src_ch]->Push(m_local_idx[in], net[subnet][src_ch]->icp_index(), data, size);
+    unsigned egress = net[subnet][src_ch]->icp_index();
+    if (m_icp_per_dir) egress += egress_dir(in, src_ch, dst_ch, subnet);
+    net[subnet][src_ch]->Push(m_local_idx[in], egress, data, size);
   }
+}
+
+// Ring direction a remote packet leaves by: the shorter one; equal distances alternate per source device.
+unsigned LocalInterconnect::egress_dir(unsigned in, unsigned src_ch, unsigned dst_ch, unsigned subnet) {
+  const unsigned cw  = m_ring[subnet]->ring_dist(src_ch, dst_ch, 0);
+  const unsigned ccw = m_ring[subnet]->ring_dist(src_ch, dst_ch, 1);
+  if (cw != ccw) return (cw < ccw) ? 0u : 1u;
+  return (m_tie_turn[in]++) & 1u;
 }
 
 // Same subnet / chiplet / local-index rule as Pop() (the consumer side).
@@ -649,29 +678,50 @@ void LocalInterconnect::handoff_ring() {
   for (unsigned s = 0; s < n_subnets; ++s) {
     ring_net* ring = m_ring[s];
 
-    // (1) inject: each chiplet's ICP egress -> ring
+    // (1) inject: each chiplet's ICP egress -> ring (one egress, or one per direction)
+    const unsigned n_egress = m_icp_per_dir ? 2u : 1u;
     for (unsigned ch = 0; ch < m_n_chiplets; ++ch) {
       xbar_router* src = net[s][ch];
-      unsigned egress = src->icp_index();
-      bool had_pending = src->HasOut(egress);   // [RINGINJ]
+      bool had_pending = false;                 // [RINGINJ]
       bool stalled = false;                     // [RINGINJ]
-      while (src->HasOut(egress)) {
-        void* data = src->TopOut(egress);
-        mem_fetch* mf = static_cast<mem_fetch*>(data);
-        unsigned final_dev = (s == REQ_NET)
-            ? (n_shader + mf->get_sub_partition_id())   // mem2device
-            : (mf->get_tpc());                          // cluster deviceID
-        unsigned dch   = m_dev_chiplet[final_dev];
-        // Ring link width = inter flit size (NOT the local xbar's local size).
-        unsigned flits = mf->get_num_flits(s == REQ_NET, /*is_local=*/false);
-        // Page-table-walk packets (TLB_FILL_ACC / TLB_FILL_REPLY) use ring class 1.
-        const bool is_ptw = (mf->get_type() == TLB_FILL_ACC ||
-                             mf->get_type() == TLB_FILL_REPLY);
-        if (!ring->inject(ch, dch, final_dev, data, flits, is_ptw ? 1u : 0u)) {
-          stalled = true; break;   // link full
+      for (unsigned k = 0; k < n_egress; ++k) {
+        unsigned egress = src->icp_index() + k;
+        const bool k_pending = src->HasOut(egress);   // [RINGINJDIR]
+        bool k_stalled = false;                       // [RINGINJDIR]
+        had_pending = had_pending || k_pending;
+        while (src->HasOut(egress)) {
+          void* data = src->TopOut(egress);
+          mem_fetch* mf = static_cast<mem_fetch*>(data);
+          unsigned final_dev = (s == REQ_NET)
+              ? (n_shader + mf->get_sub_partition_id())   // mem2device
+              : (mf->get_tpc());                          // cluster deviceID
+          unsigned dch   = m_dev_chiplet[final_dev];
+          // Ring link width = inter flit size (NOT the local xbar's local size).
+          unsigned flits = mf->get_num_flits(s == REQ_NET, /*is_local=*/false);
+          // Page-table-walk packets (TLB_FILL_ACC / TLB_FILL_REPLY) use ring class 1.
+          const bool is_ptw = (mf->get_type() == TLB_FILL_ACC ||
+                               mf->get_type() == TLB_FILL_REPLY);
+          bool ok;
+          if (m_icp_per_dir) {
+            assert(ring->ring_dist(ch, dch, k) <= ring->ring_dist(ch, dch, k ^ 1u));  // shortest
+            ok = ring->inject_dir(ch, k, dch, final_dev, data, flits, is_ptw ? 1u : 0u);
+          } else {
+            ok = ring->inject(ch, dch, final_dev, data, flits, is_ptw ? 1u : 0u);
+          }
+          if (!ok) {
+            k_stalled = true; break;   // link full
+          }
+          (void) src->Pop(egress);
+          if (g_accelsim_diag) {     // [RINGINJ], [RINGINJDIR]
+            m_rinj_ok[s][ch]++;
+            if (m_icp_per_dir) m_rinj_dir_ok[s][2 * ch + k]++;
+          }
         }
-        (void) src->Pop(egress);
-        if (g_accelsim_diag) m_rinj_ok[s][ch]++;  // [RINGINJ]
+        stalled = stalled || k_stalled;
+        if (g_accelsim_diag && m_icp_per_dir && k_pending) {   // [RINGINJDIR]
+          m_rinj_dir_busy[s][2 * ch + k]++;
+          if (k_stalled) m_rinj_dir_stall[s][2 * ch + k]++;
+        }
       }
       // [RINGINJ]: egress had work this cycle; stalled = blocked by ring-link-full.
       if (g_accelsim_diag && had_pending) {
@@ -850,6 +900,20 @@ void LocalInterconnect::DisplayStats() const {
                stall, 100.0 * stall / adv, ok,
                busy ? 100.0 * stall / busy : 0.0);
       }
+    }
+    // [RINGINJDIR]: the same per egress direction (cw goes to c+1, ccw to c-1).
+    for (unsigned s = 0; m_icp_per_dir && s < m_ring.size(); ++s) {
+      const char* tag = (s == REQ_NET) ? "Req" : "Reply";
+      double adv = m_rinj_advances ? (double)m_rinj_advances : 1.0;
+      for (unsigned ch = 0; ch < m_n_chiplets; ++ch)
+        for (unsigned k = 0; k < 2; ++k) {
+          const unsigned i = 2 * ch + k;
+          printf("[RINGINJDIR] %-5s src_chiplet=%u dir=%s busy=%llu(%.1f%%) stall=%llu(%.1f%%) "
+                 "injected=%llu\n", tag, ch, k ? "ccw" : "cw",
+                 m_rinj_dir_busy[s][i], 100.0 * m_rinj_dir_busy[s][i] / adv,
+                 m_rinj_dir_stall[s][i], 100.0 * m_rinj_dir_stall[s][i] / adv,
+                 m_rinj_dir_ok[s][i]);
+        }
     }
     // [RINGLINK]: load of the link out of node c: cw goes to c+1, ccw to c-1.
     for (unsigned s = 0; s < m_ring.size(); ++s) {
